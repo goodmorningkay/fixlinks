@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -64,12 +65,32 @@ if (
   const { version } = JSON.parse(
     readFileSync(join(projectRoot, 'package.json'), 'utf8')
   );
-  verifyReleaseArtifacts(
-    resolve(
-      process.argv[2] ?? join(projectRoot, 'out/make/squirrel.windows/x64')
-    ),
+  const lock = JSON.parse(
+    readFileSync(join(projectRoot, 'package-lock.json'), 'utf8')
+  );
+  assert.equal(
+    lock.version,
+    version,
+    'The lockfile version must match package.json.'
+  );
+  assert.equal(
+    lock.packages[''].version,
+    version,
+    'The root package version must match package.json.'
+  );
+  const directory = resolve(
+    process.argv[2] ?? join(projectRoot, 'out/make/squirrel.windows/x64')
+  );
+  const files = verifyReleaseArtifacts(
+    directory,
     version,
     process.env.GITHUB_REF_NAME
+  );
+  const pkg = files.find((file) => file.endsWith('.nupkg'));
+  execFileSync(
+    'go',
+    ['run', './scripts/resources', 'verify', join(directory, pkg), version],
+    { cwd: projectRoot, stdio: 'inherit' }
   );
   console.log(`Verified Squirrel release v${version}.`);
 }

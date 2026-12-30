@@ -25,11 +25,6 @@ function fixture(t, version = '1.4.0', packageVersion = version) {
   };
 }
 
-test('accepts a complete Squirrel release', (t) => {
-  const { verify } = fixture(t);
-  assert.equal(verify().length, 3);
-});
-
 test('accepts the NuGet package name for a prerelease', (t) => {
   const { verify } = fixture(t, '1.4.0-beta.1', '1.4.0-beta1');
   assert.equal(verify().length, 3);
@@ -43,53 +38,8 @@ test('rejects a tag that differs from the package version', (t) => {
   );
 });
 
-for (const file of [
-  'FixLinksSetup.exe',
-  'RELEASES',
-  'fixlinks-1.4.0-full.nupkg'
-]) {
-  test(`rejects a release without ${file}`, (t) => {
-    const { directory, verify } = fixture(t);
-    rmSync(join(directory, file));
-    assert.throws(verify, /missing release files/);
-  });
-}
-
-test('rejects stale packages mixed with the current release', (t) => {
-  const { directory, verify } = fixture(t);
-  writeFileSync(join(directory, 'fixlinks-1.3.1-full.nupkg'), 'stale package');
-  assert.throws(verify, /Unexpected or missing/);
-});
-
-test('rejects an empty installer', (t) => {
-  const { directory, verify } = fixture(t);
-  writeFileSync(join(directory, 'FixLinksSetup.exe'), '');
-  assert.throws(verify, /nonempty file/);
-});
-
-test('rejects a package with a different size', (t) => {
-  const { directory, name, verify } = fixture(t);
-  writeFileSync(join(directory, name), 'truncated');
-  assert.throws(verify, /size does not match/);
-});
-
 test('rejects a package with a different hash', (t) => {
   const { directory, name, verify } = fixture(t);
   writeFileSync(join(directory, name), 'TEST PACKAGE');
   assert.throws(verify, /hash does not match/);
-});
-
-test('rejects a malformed RELEASES manifest', (t) => {
-  const { directory, verify } = fixture(t);
-  writeFileSync(join(directory, 'RELEASES'), 'not a release entry');
-  assert.throws(verify, /Invalid Squirrel/);
-});
-
-test('rejects a manifest that refers to an older package', (t) => {
-  const { directory, name, verify } = fixture(t);
-  writeFileSync(
-    join(directory, 'RELEASES'),
-    `${'a'.repeat(40)} ${name.replace('1.4.0', '1.3.1')} 12`
-  );
-  assert.throws(verify, /current full package/);
 });

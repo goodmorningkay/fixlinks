@@ -20,6 +20,14 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -47,6 +55,12 @@ jobs:
       - name: Verify update artifacts
         run: npm run verify:release
 
+      - name: Check for races and test the clipboard on the disposable desktop
+        run: go test -race -count=1 -tags=desktoptest ./internal/...
+
+      - name: Test installed updates from Electron and Go
+        run: npm run test:installed
+
       - name: Upload, verify, and publish GitHub release
         shell: bash
         env:
@@ -61,9 +75,11 @@ jobs:
             fi
             gh release upload "$GITHUB_REF_NAME" "${artifacts[@]}" --clobber
           else
-            release_flags=(--draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes)
+            release_flags=(--draft --verify-tag --title "$GITHUB_REF_NAME")
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              release_flags+=(--prerelease)
+              release_flags+=(--prerelease --notes-from-tag)
+            else
+              release_flags+=(--generate-notes)
             fi
             gh release create "$GITHUB_REF_NAME" "${artifacts[@]}" "${release_flags[@]}"
           fi

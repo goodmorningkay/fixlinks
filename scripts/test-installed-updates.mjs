@@ -1,33 +1,58 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { cp, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile
+} from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-// Resolve the build tools from the Forge maker that owns them.
+import { UpdateFeed } from '../test/fixtures/update-feed.mjs';
+import { build, make } from './build.mjs';
+import { legacyRelease } from './legacy-test.mjs';
+
+const ELECTRON = '1.4.0';
+const FIRST_GO = '1.4.1';
+const NEXT_GO = '1.4.2';
+
 const require = createRequire(import.meta.url);
-const makerRequire = createRequire(
-  require.resolve('@electron-forge/maker-squirrel')
-);
-const { createWindowsInstaller } = makerRequire('electron-winstaller');
-const { createPackage, extractAll } = makerRequire('@electron/asar');
 const project = dirname(dirname(fileURLToPath(import.meta.url)));
-assert.equal(process.platform, 'win32', 'This test needs Windows.');
+const wine = process.argv.includes('--wine');
+if (wine) {
+  assert.ok(
+    process.platform === 'linux' && process.env.WINEPREFIX,
+    'Use an isolated Wine prefix.'
+  );
+} else {
+  assert.equal(process.platform, 'win32', 'This test needs Windows.');
+}
+const winPath = (path) => (wine ? `Z:${path.replaceAll('/', '\\')}` : path);
+const goOnly = process.argv.includes('--go-only');
+const exe = 'FixLinksUpdateTest.exe';
 const id = `fixlinks-update-test-${Date.now()}`;
 const root = join(project, 'out', id);
 const install = join(root, 'installed', id);
 const profile = join(root, 'profile');
+const versions = goOnly ? [FIRST_GO, NEXT_GO] : [ELECTRON, FIRST_GO, NEXT_GO];
+const feed = new UpdateFeed(id, versions[0]);
 const report = {
   id,
   root,
-  versions: ['1.3.1', '1.3.2'],
+  versions,
+  environment: wine ? 'Wine' : 'Windows',
   checks: [],
-  requests: [],
+  requests: feed.requests,
   result: 'running'
 };
 await mkdir(root, { recursive: true });
@@ -36,72 +61,23 @@ await new Promise((resolve) => controlProbe.listen(0, '127.0.0.1', resolve));
 const controlPort = controlProbe.address().port;
 await new Promise((resolve) => controlProbe.close(resolve));
 const token = randomUUID();
-let latest = '1.3.1';
-let mode = 'normal';
-let interrupted = 0;
-const artifacts = new Map();
-const feedServer = createServer(async (req, res) => {
-  report.requests.push({ time: new Date().toISOString(), url: req.url, mode });
-  try {
-    if (mode === 'offline') {
-      res.writeHead(503).end('Test connection failure');
-      return;
-    }
-    if (req.url.includes('/RELEASES')) {
-      const manifest = await readFile(
-        join(artifacts.get(latest), 'RELEASES'),
-        'utf8'
-      );
-      const packageName = manifest.trim().split(/\s+/)[1];
-      res.end(
-        manifest.replace(
-          packageName,
-          `http://127.0.0.1:${feedServer.address().port}/packages/${latest}/${packageName}`
-        )
-      );
-      return;
-    }
-    const match = /^\/packages\/(1\.3\.[12])\/([^/?]+\.nupkg)/.exec(req.url);
-    if (!match || match[2] !== `${id}-${match[1]}-full.nupkg`) {
-      res.writeHead(404).end();
-      return;
-    }
-    const file = join(artifacts.get(match[1]), match[2]);
-    const stream = createReadStream(file, { highWaterMark: 256 * 1024 });
-    res.on('close', () => stream.destroy());
-    stream.on('error', (error) => res.destroy(error));
-    if (mode === 'interrupt') {
-      interrupted++;
-      stream.once('data', (chunk) => {
-        res.write(chunk);
-        res.destroy();
-        stream.destroy();
-      });
-      return;
-    }
-    stream.on('data', (chunk) => {
-      stream.pause();
-      res.write(chunk);
-      setTimeout(() => stream.resume(), 3);
-    });
-    stream.on('end', () => res.end());
-  } catch (error) {
-    res.writeHead(500).end(String(error));
-  }
-});
-await new Promise((resolve) => feedServer.listen(0, '127.0.0.1', resolve));
-const feed = `http://127.0.0.1:${feedServer.address().port}`;
+await feed.start();
 const config = {
-  feed,
+  id,
+  feed: feed.url,
   controlPort,
   token,
-  profile,
-  log: join(root, 'events.jsonl')
+  profile: winPath(profile),
+  log: winPath(join(root, 'events.jsonl'))
 };
 
 function run(executable, args, timeout = 120_000) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { windowsHide: true, cwd: root });
+    const child = spawn(
+      wine ? 'wine' : executable,
+      wine ? [executable, ...args] : args,
+      { windowsHide: true, cwd: root }
+    );
     let output = '';
     child.stdout?.on('data', (chunk) => {
       output += chunk;
@@ -113,7 +89,10 @@ function run(executable, args, timeout = 120_000) {
       child.kill();
       reject(new Error(`Timed out: ${executable}\n${output}`));
     }, timeout);
-    child.on('error', reject);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
     child.on('exit', (code) => {
       clearTimeout(timer);
       if (code === 0) {
@@ -124,6 +103,7 @@ function run(executable, args, timeout = 120_000) {
     });
   });
 }
+
 async function request(path = '/status', input) {
   const response = await fetch(`http://127.0.0.1:${controlPort}${path}`, {
     method: input ? 'POST' : 'GET',
@@ -135,91 +115,130 @@ async function request(path = '/status', input) {
   assert.ok(response.ok, JSON.stringify(result));
   return result;
 }
+
 async function until(label, predicate, timeout = 60_000) {
   const end = Date.now() + timeout;
   let last;
   while (Date.now() < end) {
     try {
       last = await request();
-      if (await predicate(last)) {
-        return last;
-      }
     } catch {
-      /* Restart can close the connection. */
+      // The control connection closes while an update restarts the app.
+      await delay(250);
+      continue;
+    }
+    // A broken assertion in a predicate must fail the test immediately.
+    if (await predicate(last)) {
+      return last;
     }
     await delay(250);
   }
   throw new Error(`Timed out: ${label}. Last state: ${JSON.stringify(last)}`);
 }
+
 async function click(label) {
   return request('/click', { label });
 }
+
 function passed(check, detail) {
   console.log(`PASS: ${check}`);
   report.checks.push({ check, detail, time: new Date().toISOString() });
 }
+
 const has = (state, label) =>
   state.menu?.some((item) => item.label === label && item.enabled);
-async function build(version) {
+
+async function release(version, staging) {
   console.log(`Build isolated release ${version}`);
-  const appDirectory = join(root, `build-${version}`);
-  await cp(join(project, 'out', 'FixLinks-win32-x64'), appDirectory, {
-    recursive: true
-  });
-  const appSource = join(root, `source-${version}`);
-  extractAll(join(appDirectory, 'resources', 'app.asar'), appSource);
-  const metadata = JSON.parse(
-    await readFile(join(appSource, 'package.json'), 'utf8')
-  );
-  Object.assign(metadata, {
-    name: id,
-    productName: `FixLinks Update Test ${id}`,
-    version,
-    main: 'installed-app.cjs'
-  });
-  await writeFile(join(appSource, 'package.json'), JSON.stringify(metadata));
-  await cp(
-    join(project, 'test', 'fixtures', 'installed-app.cjs'),
-    join(appSource, 'installed-app.cjs')
-  );
-  await writeFile(
-    join(appSource, 'installed-test.json'),
-    JSON.stringify(config)
-  );
-  await createPackage(appSource, join(appDirectory, 'resources', 'app.asar'));
-  await rename(
-    join(appDirectory, 'FixLinks.exe'),
-    join(appDirectory, 'FixLinksUpdateTest.exe')
-  );
-  await run(makerRequire.resolve('electron-winstaller/vendor/rcedit.exe'), [
-    join(appDirectory, 'FixLinksUpdateTest.exe'),
-    '--set-version-string',
-    'ProductName',
-    `FixLinks Update Test ${id}`,
-    '--set-version-string',
-    'CompanyName',
-    id,
-    '--set-file-version',
-    version,
-    '--set-product-version',
-    version
-  ]);
-  const outputDirectory = join(root, `release-${version}`);
-  await createWindowsInstaller({
-    appDirectory,
-    outputDirectory,
-    name: id,
-    exe: 'FixLinksUpdateTest.exe',
-    version,
-    setupExe: 'FixLinksUpdateTestSetup.exe',
-    noMsi: true,
-    noDelta: true,
-    skipUpdateIcon: true
-  });
-  artifacts.set(version, outputDirectory);
+  const directory = join(staging, `build-${version}`);
+  const output = join(staging, `release-${version}`);
+  const product = `FixLinks Test ${id.split('-').at(-1)}`;
+  if (version === ELECTRON) {
+    await legacyRelease({
+      root: staging,
+      config,
+      exe,
+      product,
+      output,
+      run,
+      winPath
+    });
+    passed('Electron 1.4.0 matches the shared link and hostname cases');
+  } else {
+    const options = {
+      directory,
+      output,
+      id,
+      exe,
+      version,
+      product,
+      test: true
+    };
+    await build(options);
+    await writeFile(
+      join(directory, 'installed-test.json'),
+      JSON.stringify(config)
+    );
+    await make(options);
+  }
+  feed.releases.set(version, output);
 }
 
-try {
+const updateExe = join(install, 'Update.exe');
+const installer = join(root, 'installed', 'SquirrelTemp', 'Update.exe');
+// Exercise the stable launcher used by the Go app's login entry.
+const launch = () => run(join(install, exe), ['--started-at-login']);
+
+async function installRelease(version) {
+  await run(installer, [
+    `--install=${winPath(feed.releases.get(version))}`,
+    '--silent'
+  ]);
+  if (version === ELECTRON) {
+    // The archived Electron test driver requires Squirrel's process launcher.
+    // Its updater finishes copying Update.exe after the installer exits.
+    await delay(1500);
+    await run(updateExe, [`--processStart=${exe}`]);
+  } else {
+    await launch();
+  }
+  const state = await until(
+    `installed ${version}`,
+    (s) => s.version === version && has(s, 'Check for update')
+  );
+  assert.ok(
+    state.isPackaged &&
+      state.execPath.toLowerCase().startsWith(winPath(install).toLowerCase())
+  );
+  passed(`Installed and started ${version}`, state.execPath);
+  return state;
+}
+
+async function quit() {
+  try {
+    await click('Exit');
+  } catch {
+    /* The process can exit before it replies. */
+  }
+  await delay(1000);
+}
+
+async function uninstall() {
+  assert.ok(resolve(install).startsWith(resolve(root) + sep));
+  await run(updateExe, ['--uninstall', '--silent']);
+  for (const v of report.versions) {
+    assert.ok(
+      !existsSync(join(install, `app-${v}`, exe)),
+      'The app was not removed'
+    );
+  }
+}
+
+async function savedConfig(name = 'config-go.json') {
+  return JSON.parse(await readFile(join(profile, name), 'utf8'));
+}
+
+async function checkPublicFeed() {
   const publicFeed = await fetch(
     'https://update.electronjs.org/goodmorningkay/fixlinks/win32-x64/1.3.0/RELEASES',
     { signal: AbortSignal.timeout(20_000) }
@@ -231,10 +250,64 @@ try {
     /https:\/\/github\.com\/goodmorningkay\/fixlinks\/releases\/download\/v[\d.]+\/fixlinks-[\d.]+-full\.nupkg/
   );
   passed('The public GitHub feed returns a usable Squirrel package URL');
+}
+
+async function prepareReleases(staging) {
   for (const version of report.versions) {
-    await build(version);
+    await release(version, staging);
   }
   await mkdir(profile, { recursive: true });
+  // Keep the bootstrap outside the installation Squirrel creates.
+  await mkdir(dirname(installer), { recursive: true });
+  await cp(
+    require.resolve('electron-winstaller/vendor/Squirrel.exe'),
+    installer
+  );
+  assert.ok(resolve(install).startsWith(resolve(root) + sep));
+}
+
+async function testFreshInstall() {
+  const state = await installRelease(FIRST_GO);
+  assert.equal(state.login.openAtLogin, true);
+  const defaults = {
+    automaticUpdates: true,
+    runAtLogin: true,
+    removeMetadata: false,
+    instagram: true,
+    twitter: true,
+    tiktok: true,
+    targetHosts: {
+      instagram: 'kkinstagram.com',
+      twitter: 'fixupx.com',
+      tiktok: 'tnktok.com'
+    }
+  };
+  assert.deepEqual(await savedConfig(), defaults);
+  await click('Automatic updates');
+  await click('Enabled');
+  const post = 'https://x.com/test/status/123?ref=keep';
+  await request('/clipboard', { text: post });
+  await delay(150);
+  assert.equal((await request()).clipboardText, post);
+  await click('Enabled');
+  await until(
+    'resume',
+    (s) => s.clipboardText === 'https://fixupx.com/test/status/123?ref=keep'
+  );
+  await click('Run at login');
+  assert.equal((await request()).login.openAtLogin, false);
+  passed('A fresh Go install uses the defaults, pauses and resumes');
+  await quit();
+  await uninstall();
+  // Keep the fresh settings as test evidence. The following installation
+  // must import the original Electron profile without a Go file present.
+  await rename(
+    join(profile, 'config-go.json'),
+    join(root, 'fresh-settings.json')
+  );
+}
+
+async function testMigration() {
   const saved = {
     automaticUpdates: false,
     runAtLogin: false,
@@ -249,33 +322,38 @@ try {
     }
   };
   await writeFile(join(profile, 'config.json'), JSON.stringify(saved));
-  // Squirrel derives its install parent from Update.exe. Keep it outside the target it creates.
-  const installer = join(root, 'installed', 'SquirrelTemp', 'Update.exe');
-  await mkdir(dirname(installer), { recursive: true });
-  await cp(
-    makerRequire.resolve('electron-winstaller/vendor/Squirrel.exe'),
-    installer
-  );
-  assert.ok(
-    resolve(install).startsWith(`${resolve(root)}\\`),
-    'Install must stay within this test run.'
-  );
-  console.log(`Install release 1.3.1 into ${install}`);
-  await run(installer, [`--install=${artifacts.get('1.3.1')}`, '--silent']);
-  await run(join(install, 'Update.exe'), [
-    '--processStart=FixLinksUpdateTest.exe'
-  ]);
-  let state = await until('installed older app', (state) =>
-    has(state, 'Check for update')
-  );
-  assert.equal(state.version, '1.3.1');
-  assert.ok(state.isPackaged && state.execPath.startsWith(install));
-  passed('The older release runs from a real Squirrel installation', {
-    version: state.version,
-    execPath: state.execPath
-  });
+  await installRelease(feed.latest);
+  if (!goOnly) {
+    await click('Run at login');
+    saved.runAtLogin = true;
+    feed.latest = FIRST_GO;
+    await click('Check for update');
+    await until(
+      'Electron download',
+      (s) => has(s, 'Restart to update'),
+      120_000
+    );
+    await click('Restart to update');
+    const state = await until(
+      'Electron to Go',
+      (s) => s.version === FIRST_GO && has(s, 'Check for update'),
+      120_000
+    );
+    assert.deepEqual(await savedConfig(), saved);
+    assert.deepEqual(await savedConfig('config.json'), saved);
+    assert.equal(state.login.openAtLogin, true);
+    await click('Run at login');
+    saved.runAtLogin = false;
+    passed(
+      'Electron updated to Go and retained the settings and startup entry'
+    );
+  }
+  return saved;
+}
+
+async function testManualChecks(saved) {
   await click('Check for update');
-  state = await until('no update result', (state) =>
+  const state = await until('no update result', (state) =>
     state.messages.some(
       (message) => message.message === 'FixLinks is up to date.'
     )
@@ -286,7 +364,7 @@ try {
   assert.equal((await request()).login.openAtLogin, true);
   passed('Run at login uses the stable installed executable');
   const messages = state.messages.length;
-  mode = 'offline';
+  feed.mode = 'offline';
   await click('Check for update');
   await until(
     'connection failure',
@@ -300,8 +378,11 @@ try {
     (state) => state.clipboardText === 'https://test.example.com/p/TEST'
   );
   passed('Failed update checks preserve clipboard processing');
-  mode = 'interrupt';
-  latest = '1.3.2';
+}
+
+async function testInterruptedDownload() {
+  feed.mode = 'interrupt';
+  feed.latest = NEXT_GO;
   const errorCount = (await request()).messages.length;
   await click('Check for update');
   await until(
@@ -309,9 +390,9 @@ try {
     (state) => state.messages.length > errorCount,
     120_000
   );
-  assert.ok(interrupted > 0);
+  assert.ok(feed.interrupted > 0);
   passed('An interrupted native download fails and permits retry');
-  mode = 'normal';
+  feed.mode = 'normal';
   await click('Check for update');
   await assert.rejects(() => click('Check for update'), /unavailable/);
   await until(
@@ -319,7 +400,7 @@ try {
     (state) => has(state, 'Restart to update'),
     120_000
   );
-  state = await request();
+  const state = await request();
   assert.ok(
     state.history.some((items) =>
       items.some(
@@ -328,6 +409,9 @@ try {
     )
   );
   passed('The real updater downloads and stages the newer full package');
+}
+
+async function testRestartWithSettingsOpen(saved) {
   await click('Fix services...');
   await until('settings window', (state) => state.windows.length === 1);
   await request('/dialog', { response: 0 });
@@ -339,27 +423,31 @@ try {
   );
   assert.equal((await request()).windows.length, 1);
   passed('Restart returns to open settings when requested');
+  await assert.rejects(
+    () =>
+      request('/save-settings', {
+        hosts: { ...saved.targetHosts, instagram: 'https://invalid.example' }
+      }),
+    /save failed/
+  );
+  assert.equal((await request()).windows.length, 1);
+  assert.deepEqual(await savedConfig(), saved);
+  passed('An invalid hostname keeps the dialog open and the file unchanged');
   saved.targetHosts.instagram = 'saved.example.com';
   await request('/save-settings', { hosts: saved.targetHosts });
-  assert.deepEqual(
-    JSON.parse(await readFile(join(profile, 'config.json'), 'utf8')),
-    saved
-  );
+  assert.deepEqual(await savedConfig(), saved);
   passed('Settings can be saved before restarting');
   await click('Fix services...');
   await until('settings reopened', (state) => state.windows.length === 1);
   await request('/dialog', { response: 1 });
   await click('Restart to update');
-  state = await until(
+  const state = await until(
     'restarted newer release',
-    (state) => state.version === '1.3.2' && has(state, 'Check for update'),
+    (state) => state.version === NEXT_GO && has(state, 'Check for update'),
     120_000
   );
-  assert.match(state.execPath, /app-1\.3\.2/);
-  assert.deepEqual(
-    JSON.parse(await readFile(join(profile, 'config.json'), 'utf8')),
-    saved
-  );
+  assert.ok(state.execPath.includes(`app-${NEXT_GO}`));
+  assert.deepEqual(await savedConfig(), saved);
   assert.equal(state.login.openAtLogin, true);
   await request('/clipboard', {
     text: 'https://www.instagram.com/p/AFTER?remove=1'
@@ -373,9 +461,12 @@ try {
     { version: state.version, execPath: state.execPath }
   );
   const pid = state.pid;
-  await run(join(install, 'app-1.3.2', 'FixLinksUpdateTest.exe'), []);
+  await run(join(install, `app-${NEXT_GO}`, exe), []);
   assert.equal((await request()).pid, pid);
   passed('The single-instance lock survives the update');
+}
+
+async function testAutomaticUpdates(saved) {
   await click('Automatic updates');
   const requestCount = report.requests.length;
   await until(
@@ -388,24 +479,9 @@ try {
   passed('Automatic checks run after 30 seconds and stay quiet when current');
   await click('Automatic updates');
   await click('Run at login');
-  try {
-    await click('Exit');
-  } catch {
-    /* The app can exit before replying. */
-  }
-  await delay(1000);
-  await run(join(install, 'Update.exe'), ['--uninstall', '--silent']);
-  console.log(
-    'Repeat installation to test a background download and normal exit'
-  );
-  await run(installer, [`--install=${artifacts.get('1.3.1')}`, '--silent']);
-  await run(join(install, 'Update.exe'), [
-    '--processStart=FixLinksUpdateTest.exe'
-  ]);
-  await until(
-    'older app reinstalled',
-    (state) => state.version === '1.3.1' && has(state, 'Check for update')
-  );
+  await quit();
+  await uninstall();
+  await installRelease(FIRST_GO);
   await click('Automatic updates');
   await until(
     'background update ready',
@@ -413,25 +489,50 @@ try {
     120_000
   );
   passed('An automatic check downloads and stages the newer release');
-  try {
-    await click('Exit');
-  } catch {
-    /* Normal exit can close the response. */
-  }
-  await delay(1000);
-  await run(join(install, 'Update.exe'), [
-    '--processStart=FixLinksUpdateTest.exe'
-  ]);
-  state = await until(
+  await quit();
+  await launch();
+  const state = await until(
     'normal launch uses the staged update',
-    (state) => state.version === '1.3.2' && has(state, 'Check for update')
+    (state) => state.version === NEXT_GO && has(state, 'Check for update')
   );
   assert.equal(state.login.openAtLogin, false);
-  assert.deepEqual(
-    JSON.parse(await readFile(join(profile, 'config.json'), 'utf8')),
-    { ...saved, automaticUpdates: true, runAtLogin: false }
-  );
+  assert.deepEqual(await savedConfig(), {
+    ...saved,
+    automaticUpdates: true,
+    runAtLogin: false
+  });
   passed('Normal exit and launch start the staged version and retain settings');
+}
+
+async function testRollback() {
+  await quit();
+  await uninstall();
+  await installRelease(ELECTRON);
+  const original = await savedConfig('config.json');
+  assert.equal(original.targetHosts.instagram, 'test.example.com');
+  assert.equal(original.runAtLogin, true);
+  assert.equal((await request()).login.openAtLogin, true);
+  passed('Reinstalling Electron uses its original settings');
+}
+
+// Keep the report, events and profiles. The Electron tree and all three
+// installer builds take close to 1 GiB and are only needed by this test.
+const staging = await mkdtemp(join(tmpdir(), 'fixlinks-fixtures-'));
+try {
+  await checkPublicFeed();
+  await prepareReleases(staging);
+  await testFreshInstall();
+
+  // Each step continues from the installed state left by the preceding step.
+  // Keep the expected preferences separate from the files the app writes.
+  const expected = await testMigration();
+  await testManualChecks(expected);
+  await testInterruptedDownload();
+  await testRestartWithSettingsOpen(expected);
+  await testAutomaticUpdates(expected);
+  if (!goOnly) {
+    await testRollback();
+  }
   report.result = 'passed';
 } catch (error) {
   report.result = 'failed';
@@ -452,14 +553,23 @@ try {
   }
   await delay(1000);
   try {
-    assert.ok(resolve(install).startsWith(`${resolve(root)}\\`));
-    await run(join(install, 'Update.exe'), ['--uninstall', '--silent']);
-    report.cleanup = 'uninstalled';
+    if (existsSync(updateExe)) {
+      await uninstall();
+      report.cleanup = 'uninstalled';
+    }
   } catch (error) {
     report.cleanup = String(error);
+    report.result = 'failed';
+    process.exitCode = 1;
   }
-  feedServer.closeAllConnections();
-  await new Promise((resolve) => feedServer.close(resolve));
+  await feed.close();
+  try {
+    await rm(staging, { recursive: true, force: true, maxRetries: 5 });
+  } catch (error) {
+    report.stagingError = String(error);
+    report.result = 'failed';
+    process.exitCode = 1;
+  }
   await writeFile(
     join(root, 'report.json'),
     `${JSON.stringify(report, null, 2)}\n`

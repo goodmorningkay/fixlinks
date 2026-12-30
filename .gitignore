@@ -19,3 +19,9 @@ pnpm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local Go commands
+/FixLinks.exe
+/fixlinks.exe
+/measure.exe
+*.test.exe

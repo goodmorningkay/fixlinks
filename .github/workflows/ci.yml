@@ -23,6 +23,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: true
+
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
@@ -51,3 +57,26 @@ jobs:
           $packageVersion = node -p "require('./package.json').version"
           $env:GITHUB_REF_NAME = "v$packageVersion"
           npm run verify:release
+
+      - name: Check for races and test the clipboard on the disposable desktop
+        if: matrix.npm == 'bundled'
+        run: go test -race -count=1 -tags=desktoptest ./internal/...
+
+      - name: Check the production executable on the disposable desktop
+        if: matrix.npm == 'bundled'
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path 'out/FixLinks-win32-x64/FixLinks.exe').Path
+          try {
+            $json = npm run --silent benchmark -- -replace-clipboard -launch $app -warmup 1s -idle 1s -count 5
+            if ($LASTEXITCODE -ne 0) { throw 'The clipboard benchmark failed.' }
+            Write-Output $json
+            $result = $json | ConvertFrom-Json
+            if ($result.idle.peakProcesses -ne 1 -or $result.copies -ne 5 -or
+                $result.timeouts -ne 0 -or $result.incorrect -ne 0) {
+              throw 'Expected one FixLinks process and 5 correct conversions.'
+            }
+          } finally {
+            Get-Process -Name FixLinks -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $app } | Stop-Process
+          }
