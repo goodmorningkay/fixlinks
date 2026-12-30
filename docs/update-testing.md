@@ -25,17 +25,18 @@ npm run test:installed
 
 If the tag is missing, use `git fetch origin tag v1.4.0`. Use `npm run test:installed -- --go-only` for a shorter Go test during development. Run the full test before release.
 
-The full test builds Electron 1.4.0 and two Go test versions, 1.4.1 and 1.4.2. These version numbers belong to the test only. Each run has a separate package ID, executable, installation, settings directory and startup entry. The test compares Electron with [the shared link and hostname cases](../test/fixtures/links.json). The Go tests use the same cases.
+The full test builds Electron 1.4.0 and two Go test versions, 2.0.0 and 2.0.1. Each run has a separate package ID, executable, installation, settings directory and startup entry. The test compares Electron with [the shared link and hostname cases](../test/fixtures/links.json). The Go tests use the same cases.
 
 The test checks the public manifest, then uses a local feed for all test updates. The real Squirrel updater installs, downloads, restarts and removes the app. A test driver supplies synthetic clipboard text and restart answers. The test calls the tray handlers and the native settings dialog. It never uses the system clipboard. Only test binaries have a control server. It listens on the loopback address and requires a test token.
 
 Check the following results in `out/fixlinks-update-test-{run}/report.json` and `events.jsonl`. The command prints the full report path. Expect `result` to be `passed` and `cleanup` to be `uninstalled`. The test removes its temporary builds and keeps the reports and test profiles.
 
-1. Electron starts, downloads the first Go package and restarts into Go. The Go settings match the original file. The startup entry uses the stable launcher.
-2. A manual check works when automatic updates are off. A failed check permits clipboard conversion. A partial download permits another attempt. Multiple clicks start only one download.
-3. With the settings dialog open, the user can return to save or discard changes and restart. The next Go version starts and keeps settings. A second instance exits.
-4. An automatic check runs after 30 seconds. A current version stays quiet. A background download takes effect after a normal exit and launch. The disabled startup option stays off.
-5. The test reinstalls Electron. It reads its original preferences. The test removes the isolated app and startup entry.
+1. A new installation creates `config.json`. A restart with only the beta file moves the saved settings to `config.json`.
+2. Electron starts, downloads the first Go package and restarts into Go. Go uses the same settings file. The startup entry uses the stable launcher.
+3. A manual check works when automatic updates are off. A failed check permits clipboard conversion. A partial download permits another attempt. Multiple clicks start only one download.
+4. With the settings dialog open, the user can return to save or discard changes and restart. The next Go version starts and keeps settings. A second instance exits.
+5. An automatic check runs after 30 seconds. A current version stays quiet. A background download takes effect after a normal exit and launch. The disabled startup option stays off.
+6. The test reinstalls Electron. It reads the preferences saved in Go. The test removes the isolated app and startup entry.
 
 The unit tests also cover the first-run delay, the six-hour interval, late results after a stop and a failed restart. The installed test does not publish releases.
 
@@ -66,4 +67,4 @@ npm run --silent benchmark -- -replace-clipboard -launch "$env:LOCALAPPDATA\fixl
 
 Use two approved stable releases to check the public path. Install the older release. After the newer release is published, check `https://update.electronjs.org/goodmorningkay/fixlinks/win32-x64/{older-version}/RELEASES`. Allow time for the service cache to change. Check that the manifest points to the newer package. Drafts and prereleases must stay off the stable feed.
 
-Check the download, tray notification, restart and version. Check offline conversion, retry and saved preferences. Keep the previous installer available. To return to Electron, exit FixLinks, uninstall the Go version and reinstall 1.4.0. The Electron app uses its original `config.json`. Changes saved only in `config-go.json` stay with the Go app.
+Check the download, tray notification, restart and version. Check offline conversion, retry and saved preferences. Keep the previous installer available. To return to Electron, exit FixLinks, uninstall the Go version and reinstall 1.4.0. Both versions use `%APPDATA%\FixLinks\config.json`. Confirm that the last preferences you saved in Go are still in effect.

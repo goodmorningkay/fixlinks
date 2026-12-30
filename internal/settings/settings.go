@@ -1,8 +1,8 @@
-// Package settings imports Electron preferences once and saves Go preferences
-// separately. An invalid saved host survives unrelated preference changes.
+// Package settings reads and saves FixLinks preferences in config.json.
 package settings
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	FileName       = "config-go.json"
-	legacyFileName = "config.json"
+	FileName     = "config.json"
+	betaFileName = "config-go.json"
 )
 
 // Config contains the effective settings. Pause is local to the current session.
@@ -45,17 +45,33 @@ type diskConfig struct {
 	RawHosts json.RawMessage `json:"targetHosts"`
 }
 
-// Open reads the Go profile first. On the first run, import the old file
-// without writing to it so the user can still return to Electron.
+// Open uses the same file as Electron. The Go beta wrote a separate file.
+// If the user switched between versions, keep the most recent preferences.
 func Open(dir string) (*Store, error) {
 	path := filepath.Join(dir, FileName)
-	data, err := os.ReadFile(path)
-	firstRun := errors.Is(err, os.ErrNotExist)
-	if firstRun {
-		data, err = os.ReadFile(filepath.Join(dir, legacyFileName))
-		if errors.Is(err, os.ErrNotExist) {
-			data, err = []byte("{}"), nil
+	betaPath := filepath.Join(dir, betaFileName)
+	source := path
+	beta, err := os.Stat(betaPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if beta != nil {
+		current, err := os.Stat(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
+		if current == nil || beta.ModTime().After(current.ModTime()) {
+			source = betaPath
+		}
+	}
+
+	data, err := os.ReadFile(source)
+	if errors.Is(err, os.ErrNotExist) && beta == nil {
+		s := &Store{path: path}
+		if err := s.commit(defaults(), nil); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if err != nil {
 		return nil, err
@@ -69,12 +85,42 @@ func Open(dir string) (*Store, error) {
 	if disk.RawHosts != nil {
 		s.loadHosts(disk.RawHosts)
 	}
-	if firstRun {
-		if err := s.commit(s.current, s.preservedHosts); err != nil {
+	if beta != nil {
+		if err := migrateBeta(path, betaPath, source, data); err != nil {
 			return nil, err
 		}
 	}
 	return s, nil
+}
+
+// Do not change either file until the selected settings have been decoded.
+// Keep a private backup if the other file contains different preferences.
+func migrateBeta(path, betaPath, source string, data []byte) error {
+	other := betaPath
+	if source == betaPath {
+		other = path
+	}
+	previous, err := os.ReadFile(other)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var backup string
+	if err == nil && !bytes.Equal(previous, data) {
+		backup, err = writeUnique(filepath.Dir(path), "config-*.bak", previous)
+		if err != nil {
+			return err
+		}
+	}
+	if source == betaPath {
+		err = os.Rename(betaPath, path)
+	} else {
+		err = os.Remove(betaPath)
+	}
+	if err != nil && backup != "" {
+		// Both originals are still present. Avoid a new backup on every retry.
+		os.Remove(backup)
+	}
+	return err
 }
 
 // Start with defaults. Apply each valid entry independently. Missing entries
@@ -153,21 +199,25 @@ func replaceFile(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(dir, ".config-*.tmp")
+	temp, err := writeUnique(dir, ".config-*.tmp", data)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
+	defer os.Remove(temp)
+	return os.Rename(temp, path)
+}
+
+func writeUnique(dir, pattern string, data []byte) (string, error) {
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
 	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return err
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
 	}
-	if err := file.Close(); err != nil {
-		return err
+	if err := errors.Join(err, file.Close()); err != nil {
+		os.Remove(file.Name())
+		return "", err
 	}
-	return os.Rename(file.Name(), path)
+	return file.Name(), nil
 }

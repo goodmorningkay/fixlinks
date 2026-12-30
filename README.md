@@ -2,11 +2,11 @@
 
 FixLinks is a Windows x64 tray app. Copy a direct Instagram, X/Twitter or TikTok post link, then paste it into Discord. FixLinks changes the hostname so that Discord can show an embed.
 
-This branch builds the Go prerelease. It uses one app process and native Windows controls. Windows tells FixLinks when the clipboard changes. The app does no periodic clipboard reads. It only creates the settings window when you need it.
+FixLinks 2 uses Go and native Windows controls. It runs in one process. Windows tells FixLinks when the clipboard changes. The app does no periodic clipboard reads. It only creates the settings window when you need it.
 
 ## Use FixLinks
 
-1. Run `FixLinksSetup.exe`. If you install this prerelease manually, exit the previous version first.
+1. Download and run [FixLinksSetup.exe](https://github.com/goodmorningkay/fixlinks/releases/latest/download/FixLinksSetup.exe). If you install an update manually, exit the previous version first.
 2. Find the FixLinks icon in the notification area. The tooltip shows whether conversion is active or paused.
 3. Copy a supported link and paste it. Right-click the icon to change options or select **Exit**.
 
@@ -41,7 +41,9 @@ FixLinks does not contact the provider to check the hostname. Choose a provider 
 
 ## Settings and upgrades
 
-On the first start, the Go app imports `%APPDATA%\FixLinks\config.json` if it exists. It saves preferences in `%APPDATA%\FixLinks\config-go.json` and leaves the original file available for recovery. Missing hosts use their defaults. For an invalid host, FixLinks shows a warning and uses the default until you save the settings. Other preferences stay in effect.
+FixLinks saves preferences in `%APPDATA%\FixLinks\config.json`. Version 2 uses the same file as version 1.4.0. Missing hosts use their defaults. For an invalid host, FixLinks shows a warning and uses the default until you save the settings. Other preferences stay in effect.
+
+If you used the Go beta, FixLinks moves your settings from `config-go.json` to `config.json`. If both files exist, FixLinks uses the newer file. It uses `config.json` if the timestamps match. If the contents differ, it keeps the other file as a `config-*.bak` backup in the same folder.
 
 The installed app uses Squirrel.Windows and the stable [GitHub Releases](https://github.com/goodmorningkay/fixlinks/releases) feed. The standalone executable can convert links and save settings. It has no login or update controls enabled.
 
@@ -88,7 +90,7 @@ Use the [maintenance guide](docs/maintenance.md) to trace a clipboard change and
 
 CI builds and verifies the Windows installer and checks the app with five clipboard conversions. The release workflow also tests installed upgrades from Electron and Go. It checks that the `v*` tag matches both npm version files. It checks the package contents, manifest name, size and SHA-1 value. It uploads the three files to a draft, downloads them and verifies them again before publication. A retry can replace a draft. The workflow leaves published versions alone.
 
-Tags with a suffix such as `v1.5.0-beta.1` create prereleases. Use an annotated tag with the release notes for testers. Stable releases use the notes that GitHub generates.
+Tags with a suffix such as `v1.5.0-beta.1` create prereleases. Use an annotated tag to supply release notes. For a lightweight tag, GitHub generates the notes.
 
 ## License
 

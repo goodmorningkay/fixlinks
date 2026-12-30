@@ -77,7 +77,10 @@ jobs:
           else
             release_flags=(--draft --verify-tag --title "$GITHUB_REF_NAME")
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-              release_flags+=(--prerelease --notes-from-tag)
+              release_flags+=(--prerelease)
+            fi
+            if [[ "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" == tag ]]; then
+              release_flags+=(--notes-from-tag)
             else
               release_flags+=(--generate-notes)
             fi

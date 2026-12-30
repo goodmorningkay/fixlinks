@@ -23,8 +23,8 @@ import { build, make } from './build.mjs';
 import { legacyRelease } from './legacy-test.mjs';
 
 const ELECTRON = '1.4.0';
-const FIRST_GO = '1.4.1';
-const NEXT_GO = '1.4.2';
+const FIRST_GO = '2.0.0';
+const NEXT_GO = '2.0.1';
 
 const require = createRequire(import.meta.url);
 const project = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -44,6 +44,8 @@ const id = `fixlinks-update-test-${Date.now()}`;
 const root = join(project, 'out', id);
 const install = join(root, 'installed', id);
 const profile = join(root, 'profile');
+const configPath = join(profile, 'config.json');
+const betaPath = join(profile, 'config-go.json');
 const versions = goOnly ? [FIRST_GO, NEXT_GO] : [ELECTRON, FIRST_GO, NEXT_GO];
 const feed = new UpdateFeed(id, versions[0]);
 const report = {
@@ -234,8 +236,9 @@ async function uninstall() {
   }
 }
 
-async function savedConfig(name = 'config-go.json') {
-  return JSON.parse(await readFile(join(profile, name), 'utf8'));
+async function savedConfig() {
+  assert.ok(!existsSync(betaPath), 'The beta file is still in use');
+  return JSON.parse(await readFile(configPath, 'utf8'));
 }
 
 async function checkPublicFeed() {
@@ -298,13 +301,20 @@ async function testFreshInstall() {
   assert.equal((await request()).login.openAtLogin, false);
   passed('A fresh Go install uses the defaults, pauses and resumes');
   await quit();
+
+  // The beta used the same format under a different name.
+  await rename(configPath, betaPath);
+  await launch();
+  await until('beta settings', (s) => s.version === FIRST_GO);
+  assert.deepEqual(await savedConfig(), {
+    ...defaults,
+    automaticUpdates: false,
+    runAtLogin: false
+  });
+  passed('The first stable launch moves beta preferences to config.json');
+  await quit();
   await uninstall();
-  // Keep the fresh settings as test evidence. The following installation
-  // must import the original Electron profile without a Go file present.
-  await rename(
-    join(profile, 'config-go.json'),
-    join(root, 'fresh-settings.json')
-  );
+  await rename(configPath, join(root, 'fresh-settings.json'));
 }
 
 async function testMigration() {
@@ -321,7 +331,7 @@ async function testMigration() {
       tiktok: 'tiktok.example.com'
     }
   };
-  await writeFile(join(profile, 'config.json'), JSON.stringify(saved));
+  await writeFile(configPath, JSON.stringify(saved));
   await installRelease(feed.latest);
   if (!goOnly) {
     await click('Run at login');
@@ -340,7 +350,6 @@ async function testMigration() {
       120_000
     );
     assert.deepEqual(await savedConfig(), saved);
-    assert.deepEqual(await savedConfig('config.json'), saved);
     assert.equal(state.login.openAtLogin, true);
     await click('Run at login');
     saved.runAtLogin = false;
@@ -496,23 +505,19 @@ async function testAutomaticUpdates(saved) {
     (state) => state.version === NEXT_GO && has(state, 'Check for update')
   );
   assert.equal(state.login.openAtLogin, false);
-  assert.deepEqual(await savedConfig(), {
-    ...saved,
-    automaticUpdates: true,
-    runAtLogin: false
-  });
+  saved.automaticUpdates = true;
+  saved.runAtLogin = false;
+  assert.deepEqual(await savedConfig(), saved);
   passed('Normal exit and launch start the staged version and retain settings');
 }
 
-async function testRollback() {
+async function testRollback(saved) {
   await quit();
   await uninstall();
-  await installRelease(ELECTRON);
-  const original = await savedConfig('config.json');
-  assert.equal(original.targetHosts.instagram, 'test.example.com');
-  assert.equal(original.runAtLogin, true);
-  assert.equal((await request()).login.openAtLogin, true);
-  passed('Reinstalling Electron uses its original settings');
+  const state = await installRelease(ELECTRON);
+  assert.deepEqual(await savedConfig(), saved);
+  assert.equal(state.login.openAtLogin, saved.runAtLogin);
+  passed('Reinstalling Electron keeps the settings saved in Go');
 }
 
 // Keep the report, events and profiles. The Electron tree and all three
@@ -531,7 +536,7 @@ try {
   await testRestartWithSettingsOpen(expected);
   await testAutomaticUpdates(expected);
   if (!goOnly) {
-    await testRollback();
+    await testRollback(expected);
   }
   report.result = 'passed';
 } catch (error) {
